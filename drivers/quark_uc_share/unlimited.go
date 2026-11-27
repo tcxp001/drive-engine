@@ -50,8 +50,8 @@ const (
 var unlimitedAPIURLPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
 
 // quarkUCUnlimitedKeeper owns the shared unlimited lease lifecycle for both
-// QuarkShare and UCShare. UC is anonymous. Quark uses an account Cookie only
-// at its API boundary and reduces it to a CDN-scoped __puus lease.
+// QuarkShare and UCShare. Account Cookies stay at the API boundary. UC derives
+// ut from __sdid; only Quark sends a CDN-scoped __puus lease on byte requests.
 var quarkUCUnlimitedKeeper = newGlobalUCUnlimitedLeaseKeeper()
 
 type ucTraditionalResolver func(context.Context) (*model.Link, error)
@@ -281,6 +281,11 @@ func (k *ucUnlimitedLeaseKeeper) Resolve(
 	provider, err := unlimitedProviderFor(d)
 	if err != nil {
 		return nil, err
+	}
+	if provider.key == "uc" {
+		if _, err := ucUnlimitedUT(d.APICookie); err != nil {
+			return nil, err
+		}
 	}
 	objectID, err := parseUCUnlimitedObjectID(file.GetID())
 	if err != nil {
@@ -802,6 +807,10 @@ func safeUnlimitedAPIMessage(
 		}
 		if params.driver != nil {
 			sensitiveValues = append(sensitiveValues, params.driver.APICookie)
+			if params.provider.key == "uc" {
+				ut := cookiepkg.GetStr(params.driver.APICookie, "__sdid")
+				sensitiveValues = append(sensitiveValues, ut, url.QueryEscape(ut))
+			}
 		}
 		for _, sensitive := range sensitiveValues {
 			if sensitive != "" {
@@ -1072,6 +1081,18 @@ func (k *ucUnlimitedLeaseKeeper) findFileMeta(
 		params.provider.key)
 }
 
+func ucUnlimitedUT(apiCookie string) (string, error) {
+	apiCookie = strings.TrimSpace(apiCookie)
+	if apiCookie == "" {
+		return "", errors.New("uc unlimited API Cookie is unavailable")
+	}
+	ut := strings.TrimSpace(cookiepkg.GetStr(apiCookie, "__sdid"))
+	if ut == "" {
+		return "", errors.New("uc unlimited API ut (__sdid) is unavailable")
+	}
+	return ut, nil
+}
+
 func (k *ucUnlimitedLeaseKeeper) apiJSON(
 	ctx context.Context,
 	params ucUnlimitedResolveParams,
@@ -1091,12 +1112,36 @@ func (k *ucUnlimitedLeaseKeeper) apiJSON(
 	if err != nil {
 		return fmt.Errorf("%s unlimited API endpoint is invalid", params.provider.key)
 	}
+	apiCookie := ""
+	if params.driver != nil && (params.provider.key == "quark" || params.provider.key == "uc") {
+		apiCookie = strings.TrimSpace(params.driver.APICookie)
+	}
+	if params.provider.key == "quark" && apiCookie == "" {
+		return errors.New("quark unlimited API Cookie is unavailable")
+	}
+	ut := ""
+	if params.provider.key == "uc" {
+		if path == "/file/download" {
+			ut, err = ucUnlimitedUT(apiCookie)
+			if err != nil {
+				return err
+			}
+		} else {
+			ut = strings.TrimSpace(cookiepkg.GetStr(apiCookie, "__sdid"))
+		}
+	}
 	values := target.Query()
 	values.Set("pr", params.provider.pr)
 	values.Set("fr", "pc")
 	if params.provider.key == "quark" {
 		values.Set("entry", "ft")
 		values.Set("uc_param_str", "")
+	} else if params.provider.key == "uc" && apiCookie != "" {
+		values.Set("sys", "win32")
+		values.Set("ve", "1.8.6")
+		if ut != "" {
+			values.Set("ut", ut)
+		}
 	}
 	for key, entries := range query {
 		for _, entry := range entries {
@@ -1123,17 +1168,10 @@ func (k *ucUnlimitedLeaseKeeper) apiJSON(
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	apiCookie := ""
-	if params.provider.key == "quark" {
-		apiCookie = strings.TrimSpace(params.driver.APICookie)
-		if apiCookie == "" {
-			return errors.New("quark unlimited API Cookie is unavailable")
-		}
-	}
 	k.mu.Lock()
 	state := k.storageStateLocked(params.key.storageID)
 	puus := state.leasePUUS
-	if puus == "" && params.provider.key == "quark" {
+	if puus == "" && apiCookie != "" {
 		puus = cookiepkg.GetStr(apiCookie, "__puus")
 		if puus != "" {
 			state.leasePUUS = puus
@@ -1150,6 +1188,10 @@ func (k *ucUnlimitedLeaseKeeper) apiJSON(
 
 	response, err := k.client.Do(request)
 	if err != nil {
+		if params.provider.key == "uc" {
+			return fmt.Errorf("uc unlimited API request failed: %s",
+				safeUnlimitedAPIMessage(&params, 0, err.Error()))
+		}
 		return fmt.Errorf("%s unlimited API request failed: %w", params.provider.key, err)
 	}
 	defer response.Body.Close()
@@ -1297,7 +1339,7 @@ func (k *ucUnlimitedLeaseKeeper) cdnRequest(
 	}
 	request.Header.Set("User-Agent", params.provider.userAgent)
 	if params.provider.key == "uc" {
-		// UC's anonymous share CDN rejects the generic drive page Referer. Its
+		// UC's share CDN rejects the generic drive page Referer. Its
 		// PC share flow uses the signed URL plus a literal backslash.
 		request.Header.Set("Referer", rawURL+"\\ ")
 	} else {

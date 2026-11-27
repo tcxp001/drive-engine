@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,8 @@ type ucUnlimitedMock struct {
 	apiPR              []string
 	apiEntries         []string
 	downloadCookie     map[string]string
+	downloadQuery      map[string]url.Values
+	downloadBody       map[string]map[string]any
 	oldFails           bool
 	strictFailure      bool
 	apiFailure         bool
@@ -46,7 +49,11 @@ type ucUnlimitedMock struct {
 
 func newUCUnlimitedMock(t *testing.T) *ucUnlimitedMock {
 	t.Helper()
-	mock := &ucUnlimitedMock{downloadCookie: make(map[string]string)}
+	mock := &ucUnlimitedMock{
+		downloadCookie: make(map[string]string),
+		downloadQuery:  make(map[string]url.Values),
+		downloadBody:   make(map[string]map[string]any),
+	}
 	mock.server = httptest.NewServer(http.HandlerFunc(mock.serveHTTP))
 	t.Cleanup(mock.server.Close)
 	return mock
@@ -95,15 +102,16 @@ func (m *ucUnlimitedMock) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			"metadata": map[string]int{"_total": 1},
 		})
 	case "/file/download":
-		var body struct {
-			ShareID string `json:"pwd_id"`
-		}
+		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		shareID, _ := body["pwd_id"].(string)
 		m.mu.Lock()
 		m.downloadCalls++
 		call := m.downloadCalls
 		m.apiCookies = append(m.apiCookies, r.Header.Get("Cookie"))
-		m.downloadCookie[body.ShareID] = r.Header.Get("Cookie")
+		m.downloadCookie[shareID] = r.Header.Get("Cookie")
+		m.downloadQuery[shareID] = r.URL.Query()
+		m.downloadBody[shareID] = body
 		apiFailure := m.apiFailure
 		oldFails := m.oldFails
 		m.mu.Unlock()
@@ -210,8 +218,9 @@ func ucUnlimitedTestDriver(storageID uint, shareID string) *QuarkUCShare {
 	return &QuarkUCShare{
 		Storage: model.Storage{ID: storageID},
 		Addition: Addition{
-			ShareId:  shareID,
-			SharePwd: "share-password",
+			ShareId:   shareID,
+			SharePwd:  "share-password",
+			APICookie: "__uid=mv-uc-account-secret; __sdid=mv-uc-machine-code; __puus=stale-lease",
 		},
 		config: driver.Config{Name: "UCShare"},
 	}
@@ -677,6 +686,7 @@ func TestUCUnlimitedInitAndListDoNotUseAccountCookie(t *testing.T) {
 	Cookie = "user-account-secret"
 	t.Cleanup(func() { Cookie = originalCookie })
 	d := ucUnlimitedTestDriver(6, "share-list")
+	d.APICookie = ""
 	d.OrderBy = "file_name"
 	d.OrderDirection = "asc"
 
@@ -702,7 +712,7 @@ func TestUCUnlimitedInitAndListDoNotUseAccountCookie(t *testing.T) {
 	}
 }
 
-func TestUCUnlimitedResolveAndStrictRangeWithoutAccountCookieOrSave(t *testing.T) {
+func TestUCUnlimitedResolveAndStrictRangeWithAPICookieAndUTWithoutSave(t *testing.T) {
 	mock := newUCUnlimitedMock(t)
 	installUCUnlimitedTestKeeper(t, mock)
 	d := ucUnlimitedTestDriver(7, "share-a")
@@ -739,22 +749,123 @@ func TestUCUnlimitedResolveAndStrictRangeWithoutAccountCookieOrSave(t *testing.T
 	}
 	for _, cookie := range mock.apiCookies {
 		if strings.Contains(cookie, "user-account-secret") {
-			t.Fatal("user account Cookie leaked into UC unlimited API")
+			t.Fatal("playback request Cookie replaced the pinned UC API Cookie")
 		}
+		if !strings.Contains(cookie, "__uid=mv-uc-account-secret") {
+			t.Fatal("UC unlimited API omitted its play account Cookie")
+		}
+	}
+	query := mock.downloadQuery["share-a"]
+	for key, expected := range map[string]string{
+		"pr": "UCBrowser", "fr": "pc", "sys": "win32", "ve": "1.8.6", "ut": "mv-uc-machine-code",
+	} {
+		if query.Get(key) != expected {
+			t.Fatalf("UC download parameter %s = %q, want %q", key, query.Get(key), expected)
+		}
+	}
+	requestBody := mock.downloadBody["share-a"]
+	if requestBody["pwd_id"] != "share-a" || requestBody["stoken"] != "stoken-share-a" ||
+		requestBody["speedup_session"] != "" {
+		t.Fatalf("UC download lost its share context: %v", requestBody)
+	}
+	if got := requestBody["fids"].([]any); len(got) != 1 || got[0] != "fid" {
+		t.Fatalf("UC download must use the original share fid: %v", got)
+	}
+	if got := requestBody["fids_token"].([]any); len(got) != 1 || got[0] != "original" {
+		t.Fatalf("UC download must use its share fid token: %v", got)
 	}
 	for _, cookie := range mock.cdnCookies {
 		if cookie != "" {
-			t.Fatalf("anonymous Cookie leaked into CDN request: %q", cookie)
+			t.Fatalf("UC account Cookie leaked into CDN request: %q", cookie)
 		}
 	}
 	for _, referer := range mock.cdnReferers {
 		if !strings.HasPrefix(referer, mock.server.URL+"/cdn/") ||
 			!strings.HasSuffix(referer, "\\") {
-			t.Fatalf("UC anonymous CDN Referer was not preserved: %q", referer)
+			t.Fatalf("UC CDN Referer was not preserved: %q", referer)
 		}
 	}
 	if !strings.Contains(mock.downloadCookie["share-a"], "__puus=lease-share-a") {
-		t.Fatalf("storage-scoped anonymous Cookie was not reused: %q", mock.downloadCookie["share-a"])
+		t.Fatalf("storage-scoped API Cookie was not reused: %q", mock.downloadCookie["share-a"])
+	}
+}
+
+func TestUCUnlimitedRequiresAPICookieAndSDID(t *testing.T) {
+	for _, apiCookie := range []string{"", "__uid=mv-uc-account-secret; __puus=stale-lease"} {
+		mock := newUCUnlimitedMock(t)
+		installUCUnlimitedTestKeeper(t, mock)
+		d := ucUnlimitedTestDriver(70, "share-missing-credential")
+		d.UnlimitedOnly = true
+		d.APICookie = apiCookie
+		_, err := d.Link(context.Background(), ucUnlimitedTestFile(), model.LinkArgs{
+			Header: http.Header{"Cookie": {"__sdid=must-not-use-request-cookie"}},
+		})
+		if err == nil {
+			t.Fatal("UC unlimited accepted missing API Cookie or __sdid")
+		}
+		mock.mu.Lock()
+		if mock.tokenCalls != 0 || mock.downloadCalls != 0 || mock.saveCalls != 0 {
+			t.Fatal("missing UC credentials attempted anonymous download or save")
+		}
+		mock.mu.Unlock()
+	}
+}
+
+func TestUCUnlimitedCachedLeaseStillRequiresAPICookieAndSDID(t *testing.T) {
+	mock := newUCUnlimitedMock(t)
+	installUCUnlimitedTestKeeper(t, mock)
+	d := ucUnlimitedTestDriver(71, "share-cached")
+	d.UnlimitedOnly = true
+	if _, err := d.Link(context.Background(), ucUnlimitedTestFile(), model.LinkArgs{}); err != nil {
+		t.Fatalf("initial resolve: %v", err)
+	}
+	for _, apiCookie := range []string{"", "__uid=mv-uc-account-secret"} {
+		d.APICookie = apiCookie
+		if _, err := d.Link(context.Background(), ucUnlimitedTestFile(), model.LinkArgs{}); err == nil {
+			t.Fatal("a cached UC lease bypassed the new credential requirement")
+		}
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if mock.downloadCalls != 1 || mock.saveCalls != 0 {
+		t.Fatal("missing credentials retried or saved instead of failing")
+	}
+}
+
+type ucUnlimitedHTTPDoerFunc func(*http.Request) (*http.Response, error)
+
+func (f ucUnlimitedHTTPDoerFunc) Do(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+func TestUCUnlimitedAPIErrorRedactsUT(t *testing.T) {
+	for _, transportFailure := range []bool{false, true} {
+		d := ucUnlimitedTestDriver(72, "share-error")
+		d.APICookie = "__uid=mv-uc-account-secret; __sdid=uc-machine+secret"
+		client := ucUnlimitedHTTPDoerFunc(func(request *http.Request) (*http.Response, error) {
+			ut := request.URL.Query().Get("ut")
+			if ut != "uc-machine+secret" {
+				t.Fatal("UC API omitted its account __sdid")
+			}
+			message := fmt.Sprintf("request %s failed; ut=%s", request.URL.String(), ut)
+			if transportFailure {
+				return nil, fmt.Errorf("%s", message)
+			}
+			payload, _ := json.Marshal(map[string]any{"status": 403, "code": 50000, "message": message})
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(bytes.NewReader(payload)),
+			}, nil
+		})
+		keeper := newUCUnlimitedLeaseKeeper(client, "https://pc-api.uc.cn/1/clouddrive")
+		params := ucUnlimitedResolveParams{driver: d, provider: mustUnlimitedProvider(d)}
+		var result map[string]any
+		err := keeper.apiJSON(context.Background(), params, http.MethodPost, "/file/download", nil,
+			map[string]any{"fids": []string{"fid"}}, &result)
+		if err == nil || strings.Contains(err.Error(), "uc-machine") || strings.Contains(err.Error(), "ut=uc") {
+			t.Fatalf("UC API error exposed its ut: %v", err)
+		}
 	}
 }
 
@@ -854,7 +965,7 @@ func TestUCUnlimitedMaintenanceRefreshesActiveLeaseBeforeExpiry(t *testing.T) {
 	}
 }
 
-func TestUCUnlimitedAnonymousCookieIsIsolatedByStorage(t *testing.T) {
+func TestUCUnlimitedAPICookieIsIsolatedByStorage(t *testing.T) {
 	mock := newUCUnlimitedMock(t)
 	installUCUnlimitedTestKeeper(t, mock)
 	for _, item := range []struct {

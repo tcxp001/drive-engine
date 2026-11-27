@@ -12,9 +12,9 @@ type Addition struct {
 	ShareId    string `json:"share_id" required:"true"`
 	SharePwd   string `json:"share_pwd"`
 	ShareToken string
-	// APICookie authorizes Quark's share download API only. Unlimited
-	// playback must never forward this complete account Cookie to a CDN or
-	// expose it in a RAW link; only the returned __puus lease is allowed.
+	// APICookie authorizes Quark/UC share APIs only. UC also derives ut from
+	// its __sdid. Never forward the complete account Cookie to a CDN or RAW
+	// link; only Quark's returned __puus lease is allowed on byte requests.
 	APICookie string `json:"api_cookie"`
 	// UnlimitedOnly is set by Media Vault playback mounts.  Those mounts must
 	// surface unlimited failures to the caller instead of silently
