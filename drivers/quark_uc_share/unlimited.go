@@ -48,6 +48,7 @@ const (
 )
 
 var unlimitedAPIURLPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
+var ucShareTokenNamePattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:stoken|(?:share[_ -]?)?fid[_ -]?token)(?:$|[^a-z0-9])`)
 
 // quarkUCUnlimitedKeeper owns the shared unlimited lease lifecycle for both
 // QuarkShare and UCShare. Account Cookies stay at the API boundary. UC derives
@@ -130,10 +131,11 @@ type ucUnlimitedLeaseKey struct {
 	storageID uint
 	shareID   string
 	fileID    string
+	scope     string
 }
 
 func (k ucUnlimitedLeaseKey) string() string {
-	return strconv.FormatUint(uint64(k.storageID), 10) + ":" + k.shareID + ":" + k.fileID
+	return strconv.FormatUint(uint64(k.storageID), 10) + ":" + k.shareID + ":" + k.fileID + ":" + k.scope
 }
 
 type ucUnlimitedObjectID struct {
@@ -143,14 +145,59 @@ type ucUnlimitedObjectID struct {
 }
 
 type ucUnlimitedResolveParams struct {
-	key       ucUnlimitedLeaseKey
-	driver    *QuarkUCShare
-	provider  unlimitedProvider
-	sharePwd  string
-	parentFID string
-	fidToken  string
-	size      int64
-	fallback  ucTraditionalResolver
+	key             ucUnlimitedLeaseKey
+	driver          *QuarkUCShare
+	provider        unlimitedProvider
+	sharePwd        string
+	parentFID       string
+	fidToken        string
+	size            int64
+	fallback        ucTraditionalResolver
+	ucMode          string
+	apiMode         string
+	anonymousCookie string
+	issuedPUGS      *string
+}
+
+// Freeze UC credentials in each lease so an edited mount cannot change an old
+// lease's refresh identity. Quark retains its existing storage-scoped lifecycle.
+func prepareUCParams(params ucUnlimitedResolveParams) (ucUnlimitedResolveParams, error) {
+	if params.provider.key != "uc" {
+		return params, nil
+	}
+	if params.driver == nil {
+		return params, errors.New("uc unlimited driver is unavailable")
+	}
+	d := *params.driver
+	mode := d.UCLinkMode
+	if mode == "" {
+		mode = "auto"
+	}
+	if mode != "auto" && mode != "anonymous" && mode != "cookie" {
+		return params, errors.New("uc unlimited link mode is invalid")
+	}
+	if mode == "anonymous" {
+		d.APICookie = ""
+	}
+	if mode == "cookie" {
+		if _, err := ucUnlimitedUT(d.APICookie); err != nil {
+			return params, err
+		}
+	}
+	params.driver = &d
+	params.ucMode = mode
+	params.apiMode = "anonymous"
+	if mode == "cookie" {
+		params.apiMode = "cookie"
+	}
+	sum := sha256.Sum256([]byte(mode + "\x00" + d.APICookie + "\x00" + params.sharePwd))
+	params.key.scope = hex.EncodeToString(sum[:])
+	params.fallback = nil
+	return params, nil
+}
+
+func (p ucUnlimitedResolveParams) apiScope() string {
+	return p.key.scope + ":" + p.apiMode
 }
 
 type ucUnlimitedSnapshot struct {
@@ -186,6 +233,7 @@ type ucUnlimitedStoken struct {
 
 type ucUnlimitedStorageState struct {
 	leasePUUS string
+	ucPUUS    map[string]string
 	stokens   map[string]ucUnlimitedStoken
 	leases    map[ucUnlimitedLeaseKey]*ucUnlimitedLease
 }
@@ -278,11 +326,14 @@ func (k *ucUnlimitedLeaseKeeper) Resolve(
 	fallback ucTraditionalResolver,
 	exposeRaw bool,
 ) (*model.Link, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	provider, err := unlimitedProviderFor(d)
 	if err != nil {
 		return nil, err
 	}
-	if provider.key == "uc" {
+	if provider.key == "uc" && d.UCLinkMode == "cookie" {
 		if _, err := ucUnlimitedUT(d.APICookie); err != nil {
 			return nil, err
 		}
@@ -309,6 +360,10 @@ func (k *ucUnlimitedLeaseKeeper) Resolve(
 		size:      file.GetSize(),
 		fallback:  fallback,
 	}
+	params, err = prepareUCParams(params)
+	if err != nil {
+		return nil, err
+	}
 
 	k.cleanupIdle()
 	if lease := k.cachedLease(params.key); lease != nil {
@@ -317,6 +372,9 @@ func (k *ucUnlimitedLeaseKeeper) Resolve(
 			// A refresh due before expiry is proactive.  A still-valid current
 			// generation remains usable if UC temporarily rejects the refresh.
 			_, _ = k.refreshLease(ctx, lease, false)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		return k.linkForLease(lease, exposeRaw), nil
 	}
@@ -327,7 +385,7 @@ func (k *ucUnlimitedLeaseKeeper) Resolve(
 			return cached, nil
 		}
 		snapshot, resolveErr := k.resolveSnapshot(ctx, params, false)
-		if resolveErr != nil {
+		if resolveErr != nil && provider.key != "uc" {
 			snapshot, resolveErr = k.resolveSnapshot(ctx, params, true)
 		}
 		if resolveErr != nil {
@@ -351,6 +409,10 @@ func (k *ucUnlimitedLeaseKeeper) Resolve(
 }
 
 func (k *ucUnlimitedLeaseKeeper) ValidateShare(ctx context.Context, d *QuarkUCShare) error {
+	if d != nil && d.config.Name == "UCShare" {
+		_, err := k.ucShareMetadata(ctx, d, "", false)
+		return err
+	}
 	provider, err := unlimitedProviderFor(d)
 	if err != nil {
 		return err
@@ -367,6 +429,10 @@ func (k *ucUnlimitedLeaseKeeper) ValidateShare(ctx context.Context, d *QuarkUCSh
 		provider: provider,
 		sharePwd: d.SharePwd,
 	}
+	params, err = prepareUCParams(params)
+	if err != nil {
+		return err
+	}
 	stoken, err := k.getStoken(ctx, params, false)
 	if err != nil {
 		return err
@@ -380,6 +446,13 @@ func (k *ucUnlimitedLeaseKeeper) ListFiles(
 	d *QuarkUCShare,
 	parentObjectID string,
 ) ([]File, error) {
+	if d != nil && d.config.Name == "UCShare" {
+		parentFID := strings.SplitN(parentObjectID, "-", 2)[0]
+		if parentFID == "" {
+			parentFID = "0"
+		}
+		return k.ucShareMetadata(ctx, d, parentFID, true)
+	}
 	if err := k.ValidateShare(ctx, d); err != nil {
 		return nil, err
 	}
@@ -398,6 +471,10 @@ func (k *ucUnlimitedLeaseKeeper) ListFiles(
 		provider: mustUnlimitedProvider(d),
 		sharePwd: d.SharePwd,
 	}
+	params, err := prepareUCParams(params)
+	if err != nil {
+		return nil, err
+	}
 	files, err := k.listFilesWithStoken(ctx, d, parentFID, d.ShareToken)
 	if err == nil {
 		return files, nil
@@ -415,12 +492,78 @@ func mustUnlimitedProvider(d *QuarkUCShare) unlimitedProvider {
 	return provider
 }
 
+func ucAttemptModes(mode string) []string {
+	if mode == "anonymous" || mode == "cookie" {
+		return []string{mode}
+	}
+	return []string{"anonymous", "cookie"}
+}
+
+func (k *ucUnlimitedLeaseKeeper) ucShareMetadata(
+	ctx context.Context, d *QuarkUCShare, parentFID string, list bool,
+) ([]File, error) {
+	if d.ShareId == "" {
+		return nil, errors.New("uc share metadata is incomplete")
+	}
+	params, err := prepareUCParams(ucUnlimitedResolveParams{
+		key:    ucUnlimitedLeaseKey{storageID: d.ID, shareID: d.ShareId},
+		driver: d, provider: mustUnlimitedProvider(d), sharePwd: d.SharePwd,
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, method := range ucAttemptModes(params.ucMode) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		params.apiMode = method
+		if method == "cookie" {
+			if _, err := ucUnlimitedUT(params.driver.APICookie); err != nil {
+				return nil, err
+			}
+		}
+		var files []File
+		for attempt := 0; attempt < 2; attempt++ {
+			var stoken string
+			stoken, err = k.getStoken(ctx, params, attempt > 0)
+			if err != nil {
+				break
+			}
+			if list {
+				files, err = k.listFilesWithParams(ctx, params, parentFID, stoken)
+			}
+			if err == nil {
+				d.ShareToken = stoken
+				return files, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+	}
+	return nil, err
+}
+
 func (k *ucUnlimitedLeaseKeeper) listFilesWithStoken(
 	ctx context.Context,
 	d *QuarkUCShare,
 	parentFID string,
 	stoken string,
 ) ([]File, error) {
+	params, err := prepareUCParams(ucUnlimitedResolveParams{
+		key:    ucUnlimitedLeaseKey{storageID: d.ID, shareID: d.ShareId},
+		driver: d, provider: mustUnlimitedProvider(d), sharePwd: d.SharePwd,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return k.listFilesWithParams(ctx, params, parentFID, stoken)
+}
+
+func (k *ucUnlimitedLeaseKeeper) listFilesWithParams(
+	ctx context.Context, params ucUnlimitedResolveParams, parentFID, stoken string,
+) ([]File, error) {
+	d := params.driver
 	files := make([]File, 0)
 	for page := 1; page <= ucUnlimitedMaxPages; page++ {
 		var response ListResp
@@ -437,12 +580,6 @@ func (k *ucUnlimitedLeaseKeeper) listFilesWithStoken(
 		}
 		if d.OrderBy != "" && d.OrderBy != "none" {
 			query.Set("_sort", "file_type:asc,"+d.OrderBy+":"+d.OrderDirection)
-		}
-		params := ucUnlimitedResolveParams{
-			key:      ucUnlimitedLeaseKey{storageID: d.ID, shareID: d.ShareId},
-			driver:   d,
-			provider: mustUnlimitedProvider(d),
-			sharePwd: d.SharePwd,
 		}
 		if err := k.apiJSON(ctx, params, http.MethodGet, "/share/sharepage/detail",
 			query, nil, &response); err != nil {
@@ -541,6 +678,7 @@ func (k *ucUnlimitedLeaseKeeper) storageStateLocked(storageID uint) *ucUnlimited
 		state = &ucUnlimitedStorageState{
 			stokens: make(map[string]ucUnlimitedStoken),
 			leases:  make(map[ucUnlimitedLeaseKey]*ucUnlimitedLease),
+			ucPUUS:  make(map[string]string),
 		}
 		k.storages[storageID] = state
 	}
@@ -631,7 +769,7 @@ func (k *ucUnlimitedLeaseKeeper) refreshLease(
 		lease.mu.RUnlock()
 
 		snapshot, resolveErr := k.resolveSnapshot(ctx, params, forceMeta)
-		if resolveErr != nil && !forceMeta {
+		if resolveErr != nil && !forceMeta && params.provider.key != "uc" {
 			snapshot, resolveErr = k.resolveSnapshot(ctx, params, true)
 		}
 		if resolveErr != nil {
@@ -662,6 +800,12 @@ func (k *ucUnlimitedLeaseKeeper) resolveSnapshot(
 	params ucUnlimitedResolveParams,
 	forceMeta bool,
 ) (ucUnlimitedSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return ucUnlimitedSnapshot{}, err
+	}
+	if params.provider.key == "uc" {
+		return k.resolveUCSnapshot(ctx, params, forceMeta)
+	}
 	stoken, err := k.getStoken(ctx, params, false)
 	if err != nil {
 		return ucUnlimitedSnapshot{}, err
@@ -725,6 +869,129 @@ func (k *ucUnlimitedLeaseKeeper) resolveSnapshot(
 	}, nil
 }
 
+func (k *ucUnlimitedLeaseKeeper) resolveUCSnapshot(
+	ctx context.Context,
+	params ucUnlimitedResolveParams,
+	forceMeta bool,
+) (ucUnlimitedSnapshot, error) {
+	var lastErr error
+	for _, method := range ucAttemptModes(params.ucMode) {
+		if err := ctx.Err(); err != nil {
+			return ucUnlimitedSnapshot{}, err
+		}
+		attempt := params
+		attempt.apiMode = method
+		if method == "cookie" {
+			if _, err := ucUnlimitedUT(attempt.driver.APICookie); err != nil {
+				return ucUnlimitedSnapshot{}, err
+			}
+		}
+		// Tokens from an anonymous listing must never authorize an account
+		// download. Re-read metadata when switching API identity or refreshing.
+		refreshMeta := forceMeta || method == "anonymous" || params.ucMode == "auto"
+		snapshot, err := k.resolveUCMethod(ctx, attempt, refreshMeta)
+		if err == nil {
+			return snapshot, nil
+		}
+		if ctx.Err() != nil {
+			return ucUnlimitedSnapshot{}, ctx.Err()
+		}
+		lastErr = err
+	}
+	return ucUnlimitedSnapshot{}, lastErr
+}
+
+func (k *ucUnlimitedLeaseKeeper) resolveUCMethod(
+	ctx context.Context,
+	params ucUnlimitedResolveParams,
+	forceMeta bool,
+) (ucUnlimitedSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return ucUnlimitedSnapshot{}, err
+	}
+	stoken := ""
+	loadContext := func(forceToken, fetchMeta bool) error {
+		var err error
+		stoken, err = k.getStoken(ctx, params, forceToken)
+		if err != nil {
+			return err
+		}
+		if !fetchMeta {
+			return nil
+		}
+		meta, err := k.findFileMeta(ctx, params, stoken, params.key.fileID, params.parentFID)
+		if err != nil {
+			return err
+		}
+		if meta.Size > 0 && meta.Size != params.size {
+			return errors.New("uc unlimited metadata has unexpected file size")
+		}
+		params.fidToken = meta.FIDToken()
+		params.parentFID = meta.ParentFID()
+		return nil
+	}
+	// One refresh budget per API identity, shared by initial metadata and
+	// download failures. Keep the old CK cached-token recovery, but anonymous
+	// and already-fresh CK requests only refresh on explicit share-token errors.
+	legacyCKRefresh := params.apiMode == "cookie" && !forceMeta
+	refreshed := false
+	err := loadContext(forceMeta, forceMeta || params.fidToken == "")
+	if err != nil && ctx.Err() == nil && (legacyCKRefresh || isUCShareTokenError(err)) {
+		refreshed = true
+		err = loadContext(true, true)
+	}
+	if err != nil {
+		return ucUnlimitedSnapshot{}, err
+	}
+	pugs := ""
+	params.issuedPUGS = &pugs
+	// At most three anonymous downloads: initial, pugs, and one token repair.
+	// The account method has at most two; neither can restart the outer policy.
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return ucUnlimitedSnapshot{}, err
+		}
+		rawURL, downloadSize, downloadErr := k.requestDownload(
+			ctx, params, stoken, params.key.fileID, params.fidToken)
+		err = downloadErr
+		if err == nil && downloadSize > 0 && downloadSize != params.size {
+			err = errors.New("uc unlimited download has unexpected file size")
+		}
+		if err == nil {
+			_, err = k.probe(ctx, params, rawURL, params.size)
+		}
+		if err == nil {
+			if err := ctx.Err(); err != nil {
+				return ucUnlimitedSnapshot{}, err
+			}
+			now := k.now()
+			return ucUnlimitedSnapshot{
+				url: rawURL, fidToken: params.fidToken, parentFID: params.parentFID,
+				size: params.size, generation: 1, obtainedAt: now,
+				refreshAt: now.Add(k.refreshAfter),
+			}, nil
+		}
+		if ctx.Err() != nil {
+			return ucUnlimitedSnapshot{}, ctx.Err()
+		}
+		usePUGS := params.apiMode == "anonymous" && params.anonymousCookie == "" && pugs != ""
+		refresh := !refreshed && (legacyCKRefresh || isUCShareTokenError(downloadErr))
+		if refresh {
+			refreshed = true
+			if err := loadContext(true, true); err != nil {
+				return ucUnlimitedSnapshot{}, err
+			}
+		}
+		if usePUGS {
+			params.anonymousCookie = cookiepkg.SetStr("", "__pugs", pugs)
+		}
+		if !refresh && !usePUGS {
+			break
+		}
+	}
+	return ucUnlimitedSnapshot{}, err
+}
+
 func parseUCUnlimitedObjectID(raw string) (ucUnlimitedObjectID, error) {
 	parts := strings.SplitN(raw, "-", 3)
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
@@ -750,11 +1017,33 @@ type ucUnlimitedDownloadResponse struct {
 }
 
 type ucUnlimitedAPIError struct {
-	provider   string
-	httpStatus int
-	apiStatus  int
-	apiCode    int
-	message    string
+	provider          string
+	httpStatus        int
+	apiStatus         int
+	apiCode           int
+	message           string
+	shareTokenInvalid bool
+}
+
+func isUCShareTokenError(err error) bool {
+	var apiErr *ucUnlimitedAPIError
+	return errors.As(err, &apiErr) && apiErr.provider == "uc" && apiErr.shareTokenInvalid
+}
+
+func explicitShareTokenInvalid(code int, message string) bool {
+	if code == 41011 || code == 41012 || code == 41031 {
+		return false // Share lifetime/access errors are not token expiry.
+	}
+	text := strings.ToLower(message)
+	if !ucShareTokenNamePattern.MatchString(text) {
+		return false
+	}
+	for _, word := range []string{"expired", "invalid", "过期", "失效", "无效"} {
+		if strings.Contains(text, word) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *ucUnlimitedAPIError) Error() string {
@@ -838,11 +1127,12 @@ func newUCUnlimitedAPIError(
 	message string,
 ) error {
 	return &ucUnlimitedAPIError{
-		provider:   provider.key,
-		httpStatus: httpStatus,
-		apiStatus:  apiStatus,
-		apiCode:    apiCode,
-		message:    safeUnlimitedAPIMessage(params, apiCode, message),
+		provider:          provider.key,
+		httpStatus:        httpStatus,
+		apiStatus:         apiStatus,
+		apiCode:           apiCode,
+		message:           safeUnlimitedAPIMessage(params, apiCode, message),
+		shareTokenInvalid: explicitShareTokenInvalid(apiCode, message),
 	}
 }
 
@@ -904,7 +1194,7 @@ func (k *ucUnlimitedLeaseKeeper) getStoken(
 	params ucUnlimitedResolveParams,
 	force bool,
 ) (string, error) {
-	cacheKey := params.key.shareID + ":" + shortSensitiveDigest(params.sharePwd)
+	cacheKey := params.key.shareID + ":" + shortSensitiveDigest(params.sharePwd) + ":" + params.apiScope()
 	now := k.now()
 	if !force {
 		k.mu.Lock()
@@ -1102,6 +1392,9 @@ func (k *ucUnlimitedLeaseKeeper) apiJSON(
 	body any,
 	result any,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	apiBase := k.apiBase
@@ -1113,14 +1406,15 @@ func (k *ucUnlimitedLeaseKeeper) apiJSON(
 		return fmt.Errorf("%s unlimited API endpoint is invalid", params.provider.key)
 	}
 	apiCookie := ""
-	if params.driver != nil && (params.provider.key == "quark" || params.provider.key == "uc") {
+	anonymous := params.provider.key == "uc" && params.apiMode == "anonymous"
+	if params.driver != nil && !anonymous {
 		apiCookie = strings.TrimSpace(params.driver.APICookie)
 	}
 	if params.provider.key == "quark" && apiCookie == "" {
 		return errors.New("quark unlimited API Cookie is unavailable")
 	}
 	ut := ""
-	if params.provider.key == "uc" {
+	if params.provider.key == "uc" && !anonymous {
 		if path == "/file/download" {
 			ut, err = ucUnlimitedUT(apiCookie)
 			if err != nil {
@@ -1133,6 +1427,9 @@ func (k *ucUnlimitedLeaseKeeper) apiJSON(
 	values := target.Query()
 	values.Set("pr", params.provider.pr)
 	values.Set("fr", "pc")
+	if anonymous && path == "/file/download" {
+		values.Set("fr", "wechat")
+	}
 	if params.provider.key == "quark" {
 		values.Set("entry", "ft")
 		values.Set("uc_param_str", "")
@@ -1171,10 +1468,17 @@ func (k *ucUnlimitedLeaseKeeper) apiJSON(
 	k.mu.Lock()
 	state := k.storageStateLocked(params.key.storageID)
 	puus := state.leasePUUS
+	if params.provider.key == "uc" {
+		puus = state.ucPUUS[params.apiScope()]
+	}
 	if puus == "" && apiCookie != "" {
 		puus = cookiepkg.GetStr(apiCookie, "__puus")
 		if puus != "" {
-			state.leasePUUS = puus
+			if params.provider.key == "uc" {
+				state.ucPUUS[params.apiScope()] = puus
+			} else {
+				state.leasePUUS = puus
+			}
 		}
 	}
 	k.mu.Unlock()
@@ -1182,12 +1486,21 @@ func (k *ucUnlimitedLeaseKeeper) apiJSON(
 	if puus != "" {
 		requestCookie = cookiepkg.SetStr(requestCookie, "__puus", puus)
 	}
+	if anonymous {
+		requestCookie = ""
+		if path == "/file/download" {
+			requestCookie = params.anonymousCookie
+		}
+	}
 	if requestCookie != "" {
 		request.Header.Set("Cookie", requestCookie)
 	}
 
 	response, err := k.client.Do(request)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if params.provider.key == "uc" {
 			return fmt.Errorf("uc unlimited API request failed: %s",
 				safeUnlimitedAPIMessage(&params, 0, err.Error()))
@@ -1195,7 +1508,21 @@ func (k *ucUnlimitedLeaseKeeper) apiJSON(
 		return fmt.Errorf("%s unlimited API request failed: %w", params.provider.key, err)
 	}
 	defer response.Body.Close()
-	k.captureLeaseCookie(params.key.storageID, response)
+	if params.provider.key == "uc" {
+		for _, cookie := range response.Cookies() {
+			if anonymous {
+				if path == "/file/download" && cookie.Name == "__pugs" && params.issuedPUGS != nil {
+					*params.issuedPUGS = cookie.Value
+				}
+			} else if cookie.Name == "__puus" && cookie.Value != "" {
+				k.mu.Lock()
+				k.storageStateLocked(params.key.storageID).ucPUUS[params.apiScope()] = cookie.Value
+				k.mu.Unlock()
+			}
+		}
+	} else {
+		k.captureLeaseCookie(params.key.storageID, response)
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		payload, readErr := io.ReadAll(io.LimitReader(
 			response.Body,
@@ -1332,6 +1659,9 @@ func (k *ucUnlimitedLeaseKeeper) cdnRequest(
 	requestRange http_range.Range,
 	useRange bool,
 ) (*http.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%s unlimited CDN request could not be created",
@@ -1371,6 +1701,9 @@ func (r *ucUnlimitedRangeReader) RangeRead(
 	ctx context.Context,
 	requestRange http_range.Range,
 ) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if r == nil || r.lease == nil {
 		return nil, errors.New("share unlimited RangeReader is unavailable")
 	}
@@ -1395,6 +1728,9 @@ func (r *ucUnlimitedRangeReader) RangeRead(
 	if err == nil {
 		return body, nil
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 
 	if status == http.StatusUnauthorized || status == http.StatusForbidden ||
 		status == http.StatusNotFound || status == http.StatusGone {
@@ -1405,6 +1741,9 @@ func (r *ucUnlimitedRangeReader) RangeRead(
 			}
 			err = retryErr
 		}
+	}
+	if lease.params.provider.key == "uc" || ctx.Err() != nil {
+		return nil, err
 	}
 	lease.keeper.logLease("fallback", lease, status, true)
 	if fallbackBody, fallbackErr := lease.readFallback(ctx, normalized); fallbackErr == nil {
@@ -1485,6 +1824,9 @@ func (l *ucUnlimitedLease) readFallback(
 }
 
 func (l *ucUnlimitedLease) ensureFallback(ctx context.Context) error {
+	if l.params.provider.key == "uc" {
+		return errors.New("uc unlimited traditional fallback is disabled")
+	}
 	now := l.keeper.now()
 	l.mu.RLock()
 	if l.fallbackReader != nil &&

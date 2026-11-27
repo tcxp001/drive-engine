@@ -218,9 +218,10 @@ func ucUnlimitedTestDriver(storageID uint, shareID string) *QuarkUCShare {
 	return &QuarkUCShare{
 		Storage: model.Storage{ID: storageID},
 		Addition: Addition{
-			ShareId:   shareID,
-			SharePwd:  "share-password",
-			APICookie: "__uid=mv-uc-account-secret; __sdid=mv-uc-machine-code; __puus=stale-lease",
+			ShareId:    shareID,
+			SharePwd:   "share-password",
+			UCLinkMode: "cookie",
+			APICookie:  "__uid=mv-uc-account-secret; __sdid=mv-uc-machine-code; __puus=stale-lease",
 		},
 		config: driver.Config{Name: "UCShare"},
 	}
@@ -687,6 +688,7 @@ func TestUCUnlimitedInitAndListDoNotUseAccountCookie(t *testing.T) {
 	t.Cleanup(func() { Cookie = originalCookie })
 	d := ucUnlimitedTestDriver(6, "share-list")
 	d.APICookie = ""
+	d.UCLinkMode = "anonymous"
 	d.OrderBy = "file_name"
 	d.OrderDirection = "asc"
 
@@ -1007,13 +1009,13 @@ func (r *capturedRangeReader) RangeRead(ctx context.Context, requestRange http_r
 	return io.NopCloser(bytes.NewReader(ucUnlimitedTestContent[requestRange.Start : requestRange.Start+requestRange.Length])), nil
 }
 
-func TestUCUnlimitedFallbackUsesCurrentContextAndSameRange(t *testing.T) {
+func TestQuarkUnlimitedFallbackUsesCurrentContextAndSameRange(t *testing.T) {
 	mock := newUCUnlimitedMock(t)
 	mock.apiFailure = true
 	keeper := installUCUnlimitedTestKeeper(t, mock)
 	fallbackReader := &capturedRangeReader{}
 	key := ucUnlimitedLeaseKey{storageID: 20, shareID: "share-fallback", fileID: "fid"}
-	driver := ucUnlimitedTestDriver(20, "share-fallback")
+	driver := quarkUnlimitedTestDriver(20, "share-fallback")
 	lease := &ucUnlimitedLease{
 		keeper: keeper,
 		params: ucUnlimitedResolveParams{

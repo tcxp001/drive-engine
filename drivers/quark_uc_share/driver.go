@@ -116,7 +116,7 @@ func (d *QuarkUCShare) List(ctx context.Context, dir model.Obj, args model.ListA
 func (d *QuarkUCShare) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
 	if d.config.Name == "UCShare" || d.config.Name == "QuarkShare" {
 		exposeRaw := args.Type == model.LinkTypeAnonymousRaw
-		allowTraditionalFallback := !exposeRaw && !d.UnlimitedOnly
+		allowTraditionalFallback := d.config.Name != "UCShare" && !exposeRaw && !d.UnlimitedOnly
 		var traditional ucTraditionalResolver
 		if allowTraditionalFallback {
 			traditional = func(currentCtx context.Context) (*model.Link, error) {
@@ -161,7 +161,7 @@ func (d *QuarkUCShare) Link(ctx context.Context, file model.Obj, args model.Link
 			}
 			return nil, err
 		}
-		if d.UnlimitedOnly {
+		if d.UnlimitedOnly || d.config.Name == "UCShare" || ctx.Err() != nil {
 			return nil, err
 		}
 		return d.resolveTraditionalLink(ctx, file, args)

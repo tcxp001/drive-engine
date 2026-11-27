@@ -15,7 +15,8 @@ type Addition struct {
 	// APICookie authorizes Quark/UC share APIs only. UC also derives ut from
 	// its __sdid. Never forward the complete account Cookie to a CDN or RAW
 	// link; only Quark's returned __puus lease is allowed on byte requests.
-	APICookie string `json:"api_cookie"`
+	APICookie  string `json:"api_cookie"`
+	UCLinkMode string `json:"uc_link_mode" type:"select" options:"auto,anonymous,cookie" default:"auto"`
 	// UnlimitedOnly is set by Media Vault playback mounts.  Those mounts must
 	// surface unlimited failures to the caller instead of silently
 	// switching to a cookie-backed account link whose native quality routes
